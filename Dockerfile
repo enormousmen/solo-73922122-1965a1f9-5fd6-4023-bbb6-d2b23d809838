@@ -13,7 +13,7 @@ COPY app ./app
 COPY scripts ./scripts
 
 # 数据与证据目录（compose 中挂载持久卷）
-RUN mkdir -p /data/evidence
+RUN mkdir -p /data/evidence /data/diagnostic-samples /data/work
 VOLUME ["/data"]
 
 EXPOSE 8000

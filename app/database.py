@@ -55,6 +55,34 @@ CREATE TABLE IF NOT EXISTS events (
     FOREIGN KEY (build_id) REFERENCES builds(build_id)
 );
 CREATE INDEX IF NOT EXISTS idx_events_build ON events(build_id, id);
+
+-- 诊断日志取样操作。状态必须持久化，使得“解冻尚未确认”时
+-- 服务被杀/重启后仍能找到待恢复操作并继续解冻。
+CREATE TABLE IF NOT EXISTS diagnostic_samples (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                   TEXT NOT NULL UNIQUE,
+    build_id              TEXT NOT NULL,
+    cgroup_path           TEXT,
+    cgroup_id             INTEGER,              -- 钉住的原始组身份
+    status                TEXT NOT NULL,        -- 见 diagnostic.DS_*
+    phase                 TEXT,                -- 更细的内部阶段
+    reason_code           TEXT,
+    reason                TEXT,
+    pending_final_status  TEXT,                 -- 解冻确认后应落的终态 complete/aborted/failed
+    copy_path             TEXT,                 -- 持久化副本路径（未丢弃时）
+    copy_available        INTEGER NOT NULL DEFAULT 0,
+    size_bytes            INTEGER,
+    original_size_bytes   INTEGER,
+    truncated             INTEGER NOT NULL DEFAULT 0,
+    sha256                TEXT,
+    freeze_wait_seconds   REAL,
+    attempts              INTEGER NOT NULL DEFAULT 1,
+    created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    completed_at          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_diag_build ON diagnostic_samples(build_id, id);
+CREATE INDEX IF NOT EXISTS idx_diag_status ON diagnostic_samples(status);
 """
 
 
@@ -66,6 +94,8 @@ class Database:
     async def connect(self) -> None:
         import os
 
+        if self._db is not None:
+            return  # 幂等：多个服务组件共享同一个 Database 实例
         parent = os.path.dirname(os.path.abspath(self._path))
         os.makedirs(parent, exist_ok=True)
         self._db = await aiosqlite.connect(self._path)
@@ -212,5 +242,124 @@ class Database:
     async def list_events(self, build_id: str) -> list[aiosqlite.Row]:
         async with self.conn.execute(
             "SELECT * FROM events WHERE build_id=? ORDER BY id", (build_id,)
+        ) as cur:
+            return list(await cur.fetchall())
+
+    # ---------- diagnostic samples ----------
+
+    _DIAG_UPDATABLE = {
+        "status",
+        "phase",
+        "reason_code",
+        "reason",
+        "pending_final_status",
+        "copy_path",
+        "copy_available",
+        "size_bytes",
+        "original_size_bytes",
+        "truncated",
+        "sha256",
+        "freeze_wait_seconds",
+        "attempts",
+        "cgroup_path",
+        "cgroup_id",
+        "completed_at",
+        "updated_at",
+    }
+
+    async def insert_diagnostic_sample(self, fields: dict) -> int:
+        cols = ["uid", "build_id", "status"]
+        vals = [fields["uid"], fields["build_id"], fields["status"]]
+        for key in (
+            "phase",
+            "cgroup_path",
+            "cgroup_id",
+            "reason_code",
+            "reason",
+            "pending_final_status",
+        ):
+            if key in fields:
+                cols.append(key)
+                vals.append(fields[key])
+        placeholders = ", ".join("?" for _ in cols)
+        async with self.conn.execute(
+            f"INSERT INTO diagnostic_samples ({', '.join(cols)}) "
+            f"VALUES ({placeholders})",
+            vals,
+        ) as cur:
+            pk = cur.lastrowid
+        await self.conn.commit()
+        return pk
+
+    async def update_diagnostic_sample(self, sample_id: int, **fields) -> None:
+        if not fields:
+            return
+        unknown = set(fields) - self._DIAG_UPDATABLE
+        if unknown:
+            raise ValueError(f"不可更新的取样字段: {sorted(unknown)}")
+        sets = ", ".join(f"{k}=?" for k in fields)
+        values = list(fields.values())
+        # 每次状态推进都刷新 updated_at（除非调用方显式给了）
+        if "updated_at" not in fields:
+            sets += ", updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+        values.append(sample_id)
+        await self.conn.execute(
+            f"UPDATE diagnostic_samples SET {sets} WHERE id=?", values
+        )
+        await self.conn.commit()
+
+    async def get_diagnostic_sample(
+        self, ref: "int | str"
+    ) -> aiosqlite.Row | None:
+        """按数字主键或 uid 查询。"""
+        if isinstance(ref, int) or (isinstance(ref, str) and ref.isdigit()):
+            async with self.conn.execute(
+                "SELECT * FROM diagnostic_samples WHERE id=?", (int(ref),)
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                return row
+        async with self.conn.execute(
+            "SELECT * FROM diagnostic_samples WHERE uid=?", (str(ref),)
+        ) as cur:
+            return await cur.fetchone()
+
+    async def get_active_sample_for_build(
+        self, build_id: str, terminal_statuses: tuple[str, ...]
+    ) -> aiosqlite.Row | None:
+        placeholders = ", ".join("?" for _ in terminal_statuses)
+        async with self.conn.execute(
+            f"""
+            SELECT * FROM diagnostic_samples
+            WHERE build_id=? AND status NOT IN ({placeholders})
+            ORDER BY id DESC LIMIT 1
+            """,
+            (build_id, *terminal_statuses),
+        ) as cur:
+            return await cur.fetchone()
+
+    async def list_diagnostic_samples(
+        self, build_id: str | None = None, limit: int = 100
+    ) -> list[aiosqlite.Row]:
+        if build_id is not None:
+            async with self.conn.execute(
+                "SELECT * FROM diagnostic_samples WHERE build_id=? "
+                "ORDER BY id DESC LIMIT ?",
+                (build_id, limit),
+            ) as cur:
+                return list(await cur.fetchall())
+        async with self.conn.execute(
+            "SELECT * FROM diagnostic_samples ORDER BY id DESC LIMIT ?", (limit,)
+        ) as cur:
+            return list(await cur.fetchall())
+
+    async def list_pending_samples(
+        self, terminal_statuses: tuple[str, ...]
+    ) -> list[aiosqlite.Row]:
+        placeholders = ", ".join("?" for _ in terminal_statuses)
+        async with self.conn.execute(
+            f"SELECT * FROM diagnostic_samples WHERE status NOT IN ({placeholders}) "
+            "ORDER BY id",
+            terminal_statuses,
         ) as cur:
             return list(await cur.fetchall())

@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 data/
 sample-cgroups/
+sample-work/
 *.db
 *.db-wal
 *.db-shm

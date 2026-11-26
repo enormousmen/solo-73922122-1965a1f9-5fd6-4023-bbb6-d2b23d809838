@@ -28,6 +28,7 @@ from .cgroup import (
 )
 from .config import Settings
 from .database import Database
+from .events import BuildEventHub
 from .schemas import (
     REASON_BASELINE_ONLY,
     REASON_NO_BASELINE,
@@ -47,10 +48,17 @@ REASON_TEXT = {
 
 
 class OomService:
-    def __init__(self, settings: Settings, database: Database, reader: CgroupReader):
+    def __init__(
+        self,
+        settings: Settings,
+        database: Database,
+        reader: CgroupReader,
+        event_hub: BuildEventHub | None = None,
+    ):
         self.settings = settings
         self.db = database
         self.reader = reader
+        self.event_hub = event_hub
         self._sampler_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------
@@ -147,6 +155,10 @@ class OomService:
         runner_cgroup_id: int | None,
     ) -> dict:
         await self.db.ensure_build(build_id)
+        # finish 通知一受理就唤醒可能正在等待冻结的诊断取样；
+        # 数据库 finish_notified 提交后也会被取样侧复查，双保险。
+        if lifecycle == "finish" and self.event_hub is not None:
+            self.event_hub.notify_finish(build_id)
         build = await self.db.get_build(build_id)
 
         duplicate_flag = bool(

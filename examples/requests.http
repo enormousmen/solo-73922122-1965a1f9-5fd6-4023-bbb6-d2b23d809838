@@ -53,3 +53,102 @@ Content-Type: application/json
 POST http://localhost:8000/api/v1/admin/sample-now
 ### 旧构建结论保持 unknown/no_oom/oom_occurred 不变，事件中可见 sample_group_replaced
 GET http://localhost:8000/api/v1/builds/build-demo-1001
+
+# ===========================================================================
+# 诊断日志取样（cgroup.freeze）
+#
+# Compose 已自动启动 sample-group 服务：
+#   cgroup 相对路径 = ci/runner-diag，cgroup_id = 424242（固定）
+#   诊断文件       = ./sample-work/424242/diagnostic.log（持续追加）
+#   freeze 延迟 1.5s 才在 cgroup.events 里 frozen=1（可观察“等待冻结”）
+#
+# 裸机准备等价样例组：
+#   python -m scripts.sample_group run --cgroup-root ./sample-cgroups \
+#     --rel ci/runner-diag --cgroup-id 424242 --work-root ./sample-work \
+#     --freeze-delay 1.5 --thaw-delay 0.8
+# ===========================================================================
+
+### 1) 开工通知（钉住组身份；诊断取样按构建号找到组与 <work>/<id>/diagnostic.log）
+POST http://localhost:8000/api/v1/notifications
+Content-Type: application/json
+
+{
+  "build_id": "build-diag-0001",
+  "lifecycle": "start",
+  "cgroup_path": "ci/runner-diag",
+  "cgroup_id": 424242
+}
+
+### 2) 取一份“暂停写入时”的副本（阻塞约 1.5s 等待 frozen=1，读完并确认解冻后 200）
+# 返回 JSON，content_base64/content 即副本；也可加 ?download=1 直接收字节
+POST http://localhost:8000/api/v1/builds/build-diag-0001/diagnostic-sample
+
+### 2b) 直接下载副本字节（curl -J -O 等价物）
+# curl -s -X POST "http://localhost:8000/api/v1/builds/build-diag-0001/diagnostic-sample?download=1" -o diagnostic-copy.log
+POST http://localhost:8000/api/v1/builds/build-diag-0001/diagnostic-sample?download=1
+
+### 3) 查询该构建最近一次取样（状态/大小/截断/sha256/事件见构建时间线）
+GET http://localhost:8000/api/v1/builds/build-diag-0001/diagnostic-sample
+
+### 4) 列出该构建全部取样
+GET http://localhost:8000/api/v1/builds/build-diag-0001/diagnostic-samples
+
+### 5) 取样详情 / 下载已完成副本（把 1 换成上一步的样本 id）
+GET http://localhost:8000/api/v1/diagnostic-samples/1
+
+###
+GET http://localhost:8000/api/v1/diagnostic-samples/1/content
+
+### 6) 解冻未确认 -> 202 thaw_pending 后，“重试”补做解冻（幂等，可反复调）
+POST http://localhost:8000/api/v1/diagnostic-samples/1/recover
+
+### 6b) 或按构建号恢复其最近一次未完成操作
+POST http://localhost:8000/api/v1/builds/build-diag-0001/recover-freeze
+
+### 6c) 扫描并恢复所有待解冻操作（服务重启时也会自动执行一遍）
+POST http://localhost:8000/api/v1/admin/recover-pending-freezes
+
+### 7) 构建退出会中止进行中的取样（丢弃副本并解冻）
+POST http://localhost:8000/api/v1/notifications
+Content-Type: application/json
+
+{
+  "build_id": "build-diag-0001",
+  "lifecycle": "finish",
+  "cgroup_path": "ci/runner-diag",
+  "cgroup_id": 424242
+}
+
+# ---------------------------------------------------------------------------
+# 中断后补做解冻（Compose 演示；ENABLE_FAULT_HOOKS=1 时可用）
+#   1) 武装崩溃钩子；2) 对“仍在运行”的构建发起取样；
+#   服务会在副本落盘后、写解冻前 os._exit(86)，连接直接中断。
+#   api 服务配了 restart: unless-stopped，会自动重启并在启动恢复中解冻、
+#   把样本置为 complete；随后 GET .../diagnostic-sample 即可看到。
+#   裸机一键覆盖该场景：
+#     python -m scripts.demo_diagnostic --spawn-server --port 8021
+# ---------------------------------------------------------------------------
+
+### 8a) 武装“读完后解冻前强杀进程”的故障钩子
+POST http://localhost:8000/api/v1/admin/faults/arm-crash-before-thaw
+
+### 8b) 再发一次开工的新构建，然后取样（该请求会断连，属预期）
+POST http://localhost:8000/api/v1/notifications
+Content-Type: application/json
+
+{
+  "build_id": "build-crash-0001",
+  "lifecycle": "start",
+  "cgroup_path": "ci/runner-diag",
+  "cgroup_id": 424242
+}
+
+###
+POST http://localhost:8000/api/v1/builds/build-crash-0001/diagnostic-sample
+
+### 8c) 等待 api 自动重启后查询：status 最终为 complete，副本仍可下载
+GET http://localhost:8000/api/v1/builds/build-crash-0001/diagnostic-sample
+
+### 9) 全部取样记录（可按 ?build_id= 过滤）
+GET http://localhost:8000/api/v1/diagnostic-samples
+

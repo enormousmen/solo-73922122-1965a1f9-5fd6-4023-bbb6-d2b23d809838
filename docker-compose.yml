@@ -3,21 +3,34 @@ services:
     build: .
     image: ci-oom-watch:latest
     container_name: ci-oom-watch
+    # 故障注入演示会让进程 os._exit(86)；unless-stopped 会自动拉起，
+    # 从而演示“重启后启动恢复补做解冻”。普通 Ctrl/stop 仍不会被重启。
+    restart: unless-stopped
     ports:
       - "8000:8000"
     environment:
-      # 真实部署改为 /sys/fs/cgroup，并放开下面的只读挂载
+      # 真实部署改为 /sys/fs/cgroup，并以可写方式挂载（需要写 cgroup.freeze）
       CGROUP_ROOT: /sample-cgroups
+      # 运行器工作根：<WORK_ROOT>/<cgroup_id>/diagnostic.log
+      WORK_ROOT: /sample-work
       DB_PATH: /data/oom.db
       EVIDENCE_DIR: /data/evidence
+      SAMPLE_DIR: /data/diagnostic-samples
       SAMPLE_INTERVAL: "5"
       SAMPLER_ENABLED: "1"
+      # 解冻确认时限与待恢复扫描
+      THAW_CONFIRM_TIMEOUT: "2"
+      RECOVERY_INTERVAL: "5"
+      # 仅样例 Compose 开启崩溃注入接口；生产不要开
+      ENABLE_FAULT_HOOKS: "1"
     volumes:
       - oom-data:/data
-      # 本地演示：样例 cgroup 组（普通目录模拟，由 scripts/cgroup_ctl.py 生成）
+      # 本地演示：样例 cgroup 组（普通目录模拟），服务要写 cgroup.freeze，需 rw
       - ./sample-cgroups:/sample-cgroups
-      # 真实环境（宿主机 cgroup v2，只读）：
-      # - /sys/fs/cgroup:/sys/fs/cgroup:ro
+      # 运行器 diagnostic.log 存放处：服务只读即可
+      - ./sample-work:/sample-work:ro
+      # 真实环境（宿主机 cgroup v2，需要写 cgroup.freeze）：
+      # - /sys/fs/cgroup:/sys/fs/cgroup:rw
     healthcheck:
       test:
         [
@@ -30,7 +43,39 @@ services:
       timeout: 3s
       retries: 5
 
-  # 一次性演示容器：与 api 共享样例组目录，跑完即退出
+  # 常驻“可延迟生效”的样例组：freeze 1.5s 后 cgroup.events 才 frozen=1，
+  # thaw 0.8s 后才 frozen=0；同时持续向 /sample-work/424242/diagnostic.log 追加。
+  # 供 examples/requests.http 手工演示“取样等待冻结”。
+  sample-group:
+    image: ci-oom-watch:latest
+    container_name: ci-sample-group
+    # 该容器只跑模拟器，不提供 /health，关闭镜像自带的健康检查
+    healthcheck:
+      disable: true
+    command:
+      - python
+      - -m
+      - scripts.sample_group
+      - run
+      - --cgroup-root
+      - /sample-cgroups
+      - --rel
+      - ci/runner-diag
+      - --cgroup-id
+      - "424242"
+      - --work-root
+      - /sample-work
+      - --freeze-delay
+      - "1.5"
+      - --thaw-delay
+      - "0.8"
+      - --write-interval
+      - "0.2"
+    volumes:
+      - ./sample-cgroups:/sample-cgroups
+      - ./sample-work:/sample-work
+
+  # 一次性 OOM 演示容器：与 api 共享样例组目录，跑完即退出
   demo:
     image: ci-oom-watch:latest
     depends_on:
@@ -41,7 +86,36 @@ services:
     volumes:
       - ./sample-cgroups:/sample-cgroups
     entrypoint: ["python", "-m", "scripts.demo", "--api-base", "http://api:8000", "--cgroup-root", "/sample-cgroups", "--keep-root"]
+    healthcheck:
+      disable: true
     profiles: ["demo"]
+
+  # 一次性诊断取样演示：等待冻结 / retry 解冻 / 崩溃重启恢复 /
+  # 客户端断开 / 换组保护，全部带自动断言
+  diag-demo:
+    image: ci-oom-watch:latest
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      CGROUP_ROOT: /sample-cgroups
+      WORK_ROOT: /sample-work
+    volumes:
+      - ./sample-cgroups:/sample-cgroups
+      - ./sample-work:/sample-work
+    entrypoint:
+      - python
+      - -m
+      - scripts.demo_diagnostic
+      - --api-base
+      - http://api:8000
+      - --cgroup-root
+      - /sample-cgroups
+      - --work-root
+      - /sample-work
+    healthcheck:
+      disable: true
+    profiles: ["diag-demo"]
 
 volumes:
   oom-data:
